@@ -23,6 +23,7 @@ agents/**/__pycache__/
 wt/*/agent.log
 wt/*/agent_report.md
 wt/*/.agent/
+.scratch/
 agent_report.md
 .ctslink
 ab/base12/external
