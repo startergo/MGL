@@ -271,6 +271,17 @@ static const char *mgl_site_name(void *p, char *buf, size_t len)
 static void mgl_site_dump(void)
 {
     static const char *kname[MGL_SITE_KINDS] = { "pass-end", "flush", "new-cmdbuf", "reapply" };
+    /* r185: what the r184 deferred clears did over the window (per frame): deferred =
+     * whole-target clears recorded, folded = became the next pass's load action,
+     * own-pass = encoded as an empty pass of their own (incl. MGL_FB_DEFER_CLEAR=0) */
+    {
+        extern uint64_t mgl_fb_clear_deferred, mgl_fb_clear_folded, mgl_fb_clear_passes;
+        static uint64_t d0, f0, p0;
+        fprintf(stderr, "MGL PROFILE clears/frame: deferred=%.2f folded=%.2f own-pass=%.2f\n",
+                (double)(mgl_fb_clear_deferred - d0) / 120.0, (double)(mgl_fb_clear_folded - f0) / 120.0,
+                (double)(mgl_fb_clear_passes - p0) / 120.0);
+        d0 = mgl_fb_clear_deferred; f0 = mgl_fb_clear_folded; p0 = mgl_fb_clear_passes;
+    }
     for (int k = 0; k < MGL_SITE_KINDS; k++)
     {
         if (!mgl_site_total[k])
