@@ -57,7 +57,7 @@ static void atomic_max_u64(_Atomic uint64_t *a, uint64_t v)
 - (uint64_t) extBufSerial
 {
     MGLDrawPriv *p = PRIV(ctx);
-    id<MTLCommandBuffer> cb = _currentCommandBuffer;
+    id<MTLCommandBuffer> cb = [self fbCB];
 
     if (cb && (__bridge void *)cb != p->tracked_cb)
     {
@@ -465,7 +465,7 @@ void mgl_buffer_pool_free(BufferData *d)
             [self endRenderEncoding];
 
             MGL_TRAIL_LOG(@"MGL TRAIL MGLRenderer+Draw.m:301 status=%d", (int)(_currentCommandBuffer ? _currentCommandBuffer.status : -1));
-            id<MTLBlitCommandEncoder> blit = [_currentCommandBuffer blitCommandEncoder];
+            id<MTLBlitCommandEncoder> blit = [[self fbCB] blitCommandEncoder];
             [blit synchronizeResource: b];
             [blit endEncoding];
 
@@ -1071,7 +1071,7 @@ bool mgl_small_promote(Buffer *b)
     [self geom3DImageShadowSync];
 
     MGL_TRAIL_LOG(@"MGL TRAIL MGLRenderer+Draw.m:816 status=%d", (int)(_currentCommandBuffer ? _currentCommandBuffer.status : -1));
-    id<MTLComputeCommandEncoder> enc = [_currentCommandBuffer computeCommandEncoder];
+    id<MTLComputeCommandEncoder> enc = [[self fbCB] computeCommandEncoder];
     if (!enc)
         return false;
 
@@ -1171,7 +1171,7 @@ bool mgl_small_promote(Buffer *b)
     [self endRenderEncoding];
 
     MGL_TRAIL_LOG(@"MGL TRAIL MGLRenderer+Draw.m:915 status=%d", (int)(_currentCommandBuffer ? _currentCommandBuffer.status : -1));
-    id<MTLBlitCommandEncoder> blit = [_currentCommandBuffer blitCommandEncoder];
+    id<MTLBlitCommandEncoder> blit = [[self fbCB] blitCommandEncoder];
     [blit copyFromBuffer: (__bridge id<MTLBuffer>)src->data.mtl_data sourceOffset: so
                 toBuffer: (__bridge id<MTLBuffer>)dst->data.mtl_data destinationOffset: dof size: size];
     [blit endEncoding];

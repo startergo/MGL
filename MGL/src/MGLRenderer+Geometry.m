@@ -1666,7 +1666,7 @@ bool geom_xfb_gpu_ensure(GLMContext ctx, Buffer *buf)
     [self endRenderEncoding];
     if (_currentCommandBuffer && _currentCommandBuffer.status >= MTLCommandBufferStatusCommitted)
         return false;
-    enc = _currentCommandBuffer ? [_currentCommandBuffer computeCommandEncoder] : nil;
+    enc = _currentCommandBuffer ? [[self fbCB] computeCommandEncoder] : nil;
     if (!enc) return false;
     [enc pushDebugGroup: @"MGL geometry xfb tess pack"];
 
@@ -1866,7 +1866,7 @@ bool geom_xfb_gpu_ensure(GLMContext ctx, Buffer *buf)
                             (void *)(__bridge void *)_currentCommandBuffer, _currentCommandBuffer ? (unsigned long)[(NSObject *)_currentCommandBuffer hash] : 0ul);
             }
             else
-    enc = [_currentCommandBuffer computeCommandEncoder];
+    enc = [[self fbCB] computeCommandEncoder];
             if (!enc) return false;
             [enc pushDebugGroup: @"MGL geometry xfb pack"];
 
@@ -2530,7 +2530,7 @@ static BOOL g3DShadowLive = NO;  /* any shadow exists (shadows are never freed b
     /* encode the copies (write-backs first, so a slice that moved between two
      * units of the same texture lands in order) */
     [self endRenderEncoding];
-    id<MTLComputeCommandEncoder> enc = [_currentCommandBuffer computeCommandEncoder];
+    id<MTLComputeCommandEncoder> enc = [[self fbCB] computeCommandEncoder];
 
     if (!enc)
         return;
@@ -2580,7 +2580,7 @@ static BOOL g3DShadowLive = NO;  /* any shadow exists (shadows are never freed b
 
     [self extBufEnsureCommandBuffer];
     [self endRenderEncoding];
-    id<MTLComputeCommandEncoder> enc = _currentCommandBuffer ? [_currentCommandBuffer computeCommandEncoder] : nil;
+    id<MTLComputeCommandEncoder> enc = _currentCommandBuffer ? [[self fbCB] computeCommandEncoder] : nil;
 
     if (!enc)
         return;
@@ -3052,7 +3052,7 @@ static GLenum mglImageCastFormat(uint8_t bpp, GLuint kind)
         /* same commit+wait sequence as texdataSubmitAndWait (that method is not in the
          * private header; keep it local so no shared header grows a texdata decl) */
         [self endRenderEncoding];
-        id<MTLCommandBuffer> cb = _currentCommandBuffer;
+        id<MTLCommandBuffer> cb = [self fbCB];
         if (cb && cb.status < MTLCommandBufferStatusCommitted)
         {
             [self commitCommandBufferWithAGXRecovery: cb];
@@ -4117,7 +4117,7 @@ static NSUInteger geomImageAtomicTexels(id<MTLTexture> view)
     if (t.textureType == MTLTextureType2DMultisampleArray)
         rp.renderTargetArrayLength = t.arrayLength;
 
-    e = [_currentCommandBuffer renderCommandEncoderWithDescriptor: rp];
+    e = [[self fbCB] renderCommandEncoderWithDescriptor: rp];
     if (!e) return;
     e.label = @"mgl-ms-define";
     [e endEncoding];
@@ -4586,7 +4586,7 @@ kernel void vkernel(device uint* out [[buffer(0)]], texture2d_ms<uint, access::r
     if (!_currentCommandBuffer || _currentCommandBuffer.status >= MTLCommandBufferStatusCommitted)
         if (![self newCommandBuffer])
             return;
-    id<MTLComputeCommandEncoder> enc = [_currentCommandBuffer computeCommandEncoder];
+    id<MTLComputeCommandEncoder> enc = [[self fbCB] computeCommandEncoder];
 
     for (int u = 0; u < TEXTURE_UNITS; u++)
     {
@@ -4746,7 +4746,7 @@ kernel void vkernel(device uint* out [[buffer(0)]], texture2d_ms<uint, access::r
                                                                  ? (size_t)gb->size - (size_t)dst : 0;
                 if (bytes)
                 {
-                    id<MTLBlitCommandEncoder> bl = [_currentCommandBuffer blitCommandEncoder];
+                    id<MTLBlitCommandEncoder> bl = [[self fbCB] blitCommandEncoder];
 
                     if (bl)
                     {
@@ -5150,7 +5150,7 @@ static bool geomAnyAtomicSlot(GLMContext ctx)
     if (!n_pending) return;
 
     /* one compute pass seeds every unit that got a fresh sidecar this dispatch */
-    enc = [_currentCommandBuffer computeCommandEncoder];
+    enc = [[self fbCB] computeCommandEncoder];
     if (!enc) return;
     for (int i = 0; i < n_pending; i++)
         [self geomSeedImageAtomic: pending[i] encoder: enc];
@@ -5253,7 +5253,7 @@ static bool geomAnyAtomicSlot(GLMContext ctx)
     [self endRenderEncoding];
     if (!_currentCommandBuffer || _currentCommandBuffer.status >= MTLCommandBufferStatusCommitted)
         [self newCommandBuffer];
-    enc = [_currentCommandBuffer computeCommandEncoder];
+    enc = [[self fbCB] computeCommandEncoder];
     if (!enc) return;
     enc.label = @"mgl-ms-image-seed";
     for (int i = 0; i < n_pending; i++)
@@ -5368,7 +5368,7 @@ static bool geomAnyAtomicSlot(GLMContext ctx)
     }
 
     if (!n_pending) return;
-    enc = [_currentCommandBuffer computeCommandEncoder];
+    enc = [[self fbCB] computeCommandEncoder];
     if (!enc) return;
     for (int i = 0; i < n_pending; i++)
         [self geomSeedImageAtomic: pending[i] encoder: enc];
@@ -6705,7 +6705,7 @@ static uint64_t geomCaptureFingerprint(GLMContext ctx, Program *program)
          * the geometry kernel below dispatches into it too, because only dispatches within
          * one encoder are guaranteed to be ordered — the kernel's indirect threadgroup count
          * (prep[4], written here on the GPU) must be visible when that dispatch is issued. */
-    id<MTLComputeCommandEncoder> enc = [_currentCommandBuffer computeCommandEncoder];
+    id<MTLComputeCommandEncoder> enc = [[self fbCB] computeCommandEncoder];
         id<MTLBuffer> ring = (__bridge id<MTLBuffer>)d->tess_ring;
         uint32_t cfg[10];
         NSUInteger wg = 64, nt = bound > (NSUInteger)d->count ? bound : (NSUInteger)d->count;
@@ -6746,7 +6746,7 @@ static uint64_t geomCaptureFingerprint(GLMContext ctx, Program *program)
     }
     else if (gpu_assembly && !implicit)   /* affine direct draws need no assembly at all */
     {
-    id<MTLComputeCommandEncoder> enc = [_currentCommandBuffer computeCommandEncoder];
+    id<MTLComputeCommandEncoder> enc = [[self fbCB] computeCommandEncoder];
         Buffer *eb = d->indexed ? (ctx->state.vao ? ctx->state.vao->element_array.buffer : NULL) : NULL;
         bool have_eb = false;
 
@@ -7066,7 +7066,7 @@ static uint64_t geomCaptureFingerprint(GLMContext ctx, Program *program)
         ctx->state.program = program;
         [self geomPrepareStageTextures: _VERTEX_SHADER];
 
-        enc = [_currentCommandBuffer renderCommandEncoderWithDescriptor: rp];
+        enc = [[self fbCB] renderCommandEncoderWithDescriptor: rp];
         if (!enc)
         {
             NSLog(@"MGL geom: capture encoder failed");
@@ -7300,7 +7300,7 @@ static uint64_t geomCaptureFingerprint(GLMContext ctx, Program *program)
 
         /* the tess import kernel's encoder is still open: joining it keeps the import's
          * writes ordered before this kernel (and before its indirect dispatch) */
-        id<MTLComputeCommandEncoder> enc = kenc ? kenc : [_currentCommandBuffer computeCommandEncoder];
+        id<MTLComputeCommandEncoder> enc = kenc ? kenc : [[self fbCB] computeCommandEncoder];
         if (!enc) return false;
         if (!kenc && gXfbPending && gXfbFenceCb != _currentCommandBuffer)
         {

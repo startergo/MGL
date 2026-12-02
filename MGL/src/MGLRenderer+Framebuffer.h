@@ -19,6 +19,8 @@
 - (id<MTLTexture>) fbEnsureDefaultFramebuffer;
 - (void) fbDefaultSizeW: (GLuint *) w h: (GLuint *) h;
 - (void) fbClear: (const MGLFBClearRequest *) req;
+/* r184: -fbFlushPendingClear / -fbCB are declared in MGLRenderer_Private.h (every
+ * renderer file starts GPU work through -fbCB) */
 - (int)  fbRead: (const MGLFBReadRequest *) req;
 - (void) fbBlit: (const MGLFBBlitRequest *) req;
 - (void) fbSwapBuffers;

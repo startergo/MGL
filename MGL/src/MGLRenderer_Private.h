@@ -62,6 +62,15 @@ void mgl_prof_frame(void);
 - (void) extVattribPreDraw: (id<MTLRenderCommandEncoder>) enc;
 @end
 
+/* r184 (MGLRenderer+Framebuffer.m): a whole-target glClear is deferred and becomes
+ * the next render pass's load action.  -fbFlushPendingClear encodes a waiting one
+ * now (its own empty pass); -fbCB is _currentCommandBuffer after that flush, and
+ * every encoder/commit started outside -newRenderEncoder goes through it. */
+@interface MGLRenderer (FBDeferredClear)
+- (void) fbFlushPendingClear;
+- (id<MTLCommandBuffer>) fbCB;
+@end
+
 /* Resolve the texture a sampler/image uniform of GL target <gl_target> on texture
  * unit <unit> must sample.  GL semantics: the sampler's dimension picks the unit's
  * binding for THAT target (a sampler2DMS reads GL_TEXTURE_2D_MULTISAMPLE even when

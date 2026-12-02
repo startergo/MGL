@@ -387,7 +387,7 @@ static id<MTLBuffer> tessRingAcquire(id<MTLDevice> device, size_t bytes, size_t 
                  * compute phase, which picks a fresh buffer when the current one is
                  * committed) reopens one. */
                 [self endRenderEncoding];
-                [self->_currentCommandBuffer commit];
+                [[self fbCB] commit];
                 self->_currentCommandBuffer = nil;
                 tHwDrawsOnCb = 0;
                 tRingExhaust = 64;   /* go per-draw for a while (keep-alive) */
@@ -2936,7 +2936,7 @@ static void tessRetireCapture(GLMContext ctx)
            in order, so the TCS output is complete before the render pass reads it */
         if (!_currentCommandBuffer || _currentCommandBuffer.status >= MTLCommandBufferStatusCommitted)
             _currentCommandBuffer = [_commandQueue commandBuffer];
-        compute_cb = _currentCommandBuffer;
+        compute_cb = [self fbCB];
         tessTimeCommandBuffer(compute_cb);   /* shared with the render pass: fires at frame commit */
     }
 
@@ -3283,7 +3283,7 @@ ph_vs = tessPhaseBegin();
         if (_currentCommandBuffer && _currentCommandBuffer.status < MTLCommandBufferStatusCommitted)
         {
             [self endRenderEncoding];
-            [_currentCommandBuffer commit];
+            [[self fbCB] commit];
         }
         else if (_currentCommandBuffer)
             [self endRenderEncoding];
@@ -3317,7 +3317,7 @@ ph_vs = tessPhaseBegin();
         if (_currentCommandBuffer && _currentCommandBuffer.status < MTLCommandBufferStatusCommitted)
         {
             [self endRenderEncoding];
-            [_currentCommandBuffer commit];
+            [[self fbCB] commit];
             ctx->state.dirty_bits = DIRTY_ALL;
         }
         _currentCommandBuffer = [_commandQueue commandBuffer];
@@ -3411,7 +3411,7 @@ ph_vs = tessPhaseBegin();
             ph_post = tessPhaseBegin();
             {
                 int slot = ring_slot;
-                id<MTLCommandBuffer> cb = _currentCommandBuffer;
+                id<MTLCommandBuffer> cb = [self fbCB];
                 if (tRingTrace())
                     fprintf(stderr, "MGL ring: register(hw) slot=%d cb=%d\n", slot,
                             cb ? (int)cb.status : -1);
@@ -3463,7 +3463,7 @@ ph_vs = tessPhaseBegin();
                         _currentCommandBuffer.status < MTLCommandBufferStatusCommitted)
                     {
                         [self endRenderEncoding];
-                        [_currentCommandBuffer commit];
+                        [[self fbCB] commit];
                         _currentCommandBuffer = nil;
                     }
                 }
@@ -3816,7 +3816,7 @@ ph_vs = tessPhaseBegin();
             if (_currentCommandBuffer && _currentCommandBuffer.status < MTLCommandBufferStatusCommitted)
             {
                 [self endRenderEncoding];
-                [_currentCommandBuffer commit];
+                [[self fbCB] commit];
                 ctx->state.dirty_bits = DIRTY_ALL;
             }
             _currentCommandBuffer = [_commandQueue commandBuffer];
@@ -3908,7 +3908,7 @@ ph_vs = tessPhaseBegin();
     if (gpu_emulated && tp->capture && ctx->state.caps.rasterizer_discard == GL_TRUE)
     {
         int rslot = ring_slot;
-        id<MTLCommandBuffer> rcb = _currentCommandBuffer;
+        id<MTLCommandBuffer> rcb = [self fbCB];
 
         if (tRingTrace())
             fprintf(stderr, "MGL ring: retire(capture-only; plain-TES draw skipped) slot=%d cb=%d\n",
@@ -4186,7 +4186,7 @@ ph_vs = tessPhaseBegin();
              * holds its own reference to the buffer object) */
             {
                 int rslot = ring_slot;
-                id<MTLCommandBuffer> rcb = _currentCommandBuffer;
+                id<MTLCommandBuffer> rcb = [self fbCB];
 
                 if (tRingTrace())
                     fprintf(stderr, "MGL ring: register(emu) slot=%d cb=%d\n", rslot,
@@ -4389,7 +4389,7 @@ ph_vs = tessPhaseBegin();
                     ctx->state.dirty_bits |= DIRTY_RENDER_STATE;
                 }
                 {
-                    id<MTLComputeCommandEncoder> ccenc = [_currentCommandBuffer computeCommandEncoder];
+                    id<MTLComputeCommandEncoder> ccenc = [[self fbCB] computeCommandEncoder];
 
                     if (ccenc)
                     {
@@ -4490,7 +4490,7 @@ ph_vs = tessPhaseBegin();
         /* the CPU reference path's block retires with the render buffer as well */
         {
             int rslot = ring_slot;
-            id<MTLCommandBuffer> rcb = _currentCommandBuffer;
+            id<MTLCommandBuffer> rcb = [self fbCB];
 
             if (tRingTrace())
                 fprintf(stderr, "MGL ring: register(cpu) slot=%d cb=%d\n", rslot,
@@ -5015,7 +5015,7 @@ static id<MTLComputePipelineState> tessWlWordsPSO(id<MTLDevice> device)
     [self endRenderEncoding];
     [self flushCommandBuffer: NO];
     [self newCommandBuffer];
-    compute_cb = _currentCommandBuffer;
+    compute_cb = [self fbCB];
     if (!compute_cb || compute_cb.status >= MTLCommandBufferStatusCommitted)
     {
         compute_cb = [_commandQueue commandBuffer];

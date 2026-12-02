@@ -425,7 +425,7 @@ kernel void mgl_xfb_scatter(const device uint32_t* record [[buffer(0)]],\n\
         return false;
 
     MGL_TRAIL_LOG(@"MGL TRAIL MGLRenderer+Gpuaudit.m:426 status=%d", (int)(_currentCommandBuffer ? _currentCommandBuffer.status : -1));
-    id<MTLBlitCommandEncoder> blit = [_currentCommandBuffer blitCommandEncoder];
+    id<MTLBlitCommandEncoder> blit = [[self fbCB] blitCommandEncoder];
     blit.label = @"MGL buffer clear";
 
     bool byteFill = false;
@@ -557,7 +557,7 @@ kernel void mgl_xfb_scatter(const device uint32_t* record [[buffer(0)]],\n\
             return false;
 
         MGL_TRAIL_LOG(@"MGL TRAIL MGLRenderer+Gpuaudit.m:557 status=%d", (int)(_currentCommandBuffer ? _currentCommandBuffer.status : -1));
-        id<MTLBlitCommandEncoder> blit = [_currentCommandBuffer blitCommandEncoder];
+        id<MTLBlitCommandEncoder> blit = [[self fbCB] blitCommandEncoder];
         blit.label = @"MGL readpixels (PBO)";
         [blit copyFromTexture:src.tex sourceSlice:src.slice sourceLevel:src.level
                  sourceOrigin:MTLOriginMake(x, y, src.plane) sourceSize:MTLSizeMake(width, height, 1)
@@ -598,7 +598,7 @@ kernel void mgl_xfb_scatter(const device uint32_t* record [[buffer(0)]],\n\
             return false;
 
         MGL_TRAIL_LOG(@"MGL TRAIL MGLRenderer+Gpuaudit.m:597 status=%d", (int)(_currentCommandBuffer ? _currentCommandBuffer.status : -1));
-        id<MTLBlitCommandEncoder> blit = [_currentCommandBuffer blitCommandEncoder];
+        id<MTLBlitCommandEncoder> blit = [[self fbCB] blitCommandEncoder];
         blit.label = @"MGL readpixels depth (PBO)";
         [blit copyFromTexture:src.tex sourceSlice:src.slice sourceLevel:src.level
                  sourceOrigin:MTLOriginMake(x, y, 0) sourceSize:MTLSizeMake(width, height, 1)

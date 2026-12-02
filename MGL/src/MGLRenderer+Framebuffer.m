@@ -58,6 +58,38 @@ typedef struct FBTargets {
     bool any;
 } FBTargets;
 
+/* r184: a whole-target clear waiting for the next render pass (FBM(ctx)->pending_clear).
+ * Encoding a glClear as its own empty pass makes a tile GPU store every cleared target
+ * and the next pass load it back; folded into that next pass as its load action, the
+ * clear is free.  rp is the pass descriptor built with the clear (CFBridgingRetain'd:
+ * it also keeps the target textures alive), valid while rp != NULL; fbo + T identify
+ * the targets it was built for (the next pass folds it only if both match). */
+typedef struct FBPendingClear {
+    void *rp;
+    Framebuffer *fbo;
+    FBTargets T;
+    MGLFBClearRequest req;      /* merged requests (colour slots, depth, stencil) */
+} FBPendingClear;
+
+/* r184 counters (tests): clears deferred, folded into a pass, and encoded as their own pass */
+uint64_t mgl_fb_clear_deferred, mgl_fb_clear_folded, mgl_fb_clear_passes;
+
+static int fbDeferClearEnabled(void)
+{
+    /* test hook: MGL_FB_DEFER_CLEAR=0 encodes every whole-target clear at once (A/B) */
+    static int on = -1;
+    if (on < 0) on = getenv("MGL_FB_DEFER_CLEAR") ? atoi(getenv("MGL_FB_DEFER_CLEAR")) : 1;
+    return on;
+}
+
+static inline FBPendingClear *fbPending(GLMContext c, bool create)
+{
+    struct MGLExtMetal_fb *m = c->mtl_funcs.ext_fb;
+    if (!m) return NULL;
+    if (!m->pending_clear && create) m->pending_clear = calloc(1, sizeof(FBPendingClear));
+    return (FBPendingClear *)m->pending_clear;
+}
+
 #pragma mark pixel format helpers
 
 static int fbKindForPixelFormat(MTLPixelFormat f)
@@ -472,7 +504,7 @@ GLuint mgl_fb_texture_sample_count(GLMContext c, Texture *tex)
 
 - (void) fbSubmitAndWait
 {
-    id<MTLCommandBuffer> cb = _currentCommandBuffer;
+    id<MTLCommandBuffer> cb = [self fbCB];
     if (cb && cb.status < MTLCommandBufferStatusCommitted)
     {
         [self commitCommandBufferWithAGXRecovery:cb];
@@ -484,7 +516,7 @@ GLuint mgl_fb_texture_sample_count(GLMContext c, Texture *tex)
 - (void) fbFlush:(bool)finish
 {
     [self flushCommandBuffer:finish];
-    id<MTLCommandBuffer> cb = _currentCommandBuffer;
+    id<MTLCommandBuffer> cb = [self fbCB];
     if (cb && cb.status >= MTLCommandBufferStatusCommitted)
     {
         if (finish) [cb waitUntilCompleted];
@@ -724,7 +756,7 @@ GLuint mgl_fb_texture_sample_count(GLMContext c, Texture *tex)
         rp.stencilAttachment.clearStencil = 0;
         rp.stencilAttachment.storeAction = MTLStoreActionStore;
     }
-    id<MTLRenderCommandEncoder> enc = [_currentCommandBuffer renderCommandEncoderWithDescriptor:rp];
+    id<MTLRenderCommandEncoder> enc = [[self fbCB] renderCommandEncoderWithDescriptor:rp];
     [enc endEncoding];
 
     STATE(dirty_bits) |= DIRTY_FBO;
@@ -754,7 +786,7 @@ GLuint mgl_fb_texture_sample_count(GLMContext c, Texture *tex)
     if (_currentRenderEncoder) [self endRenderEncoding];
     [self fbEnsureCommandBuffer];
     MGL_TRAIL_LOG(@"MGL TRAIL MGLRenderer+Framebuffer.m:756 status=%d", (int)(_currentCommandBuffer ? _currentCommandBuffer.status : -1));
-    id<MTLBlitCommandEncoder> blit = [_currentCommandBuffer blitCommandEncoder];
+    id<MTLBlitCommandEncoder> blit = [[self fbCB] blitCommandEncoder];
     [blit copyFromTexture:old toTexture:nt];
     [blit endEncoding];
 
@@ -1031,8 +1063,28 @@ static void fbSetAttachment(MTLRenderPassAttachmentDescriptor *a, const FBTarget
     [self fbInitDefaultFramebuffer];
     if (![self fbCollectTargets:ctx->state.framebuffer into:&T renderTarget:true])
     {
+        [self fbFlushPendingClear];
         _renderPassDescriptor = nil;
         return false;
+    }
+
+    /* r184: a whole-target clear of exactly these targets is waiting: it becomes this
+     * pass's load action (built with the clear when it was issued); a clear of other
+     * targets is encoded first, as its own pass */
+    {
+        FBPendingClear *p = fbPending(ctx, false);
+        if (p && p->rp)
+        {
+            if (p->fbo == ctx->state.framebuffer && memcmp(&p->T, &T, sizeof(FBTargets)) == 0)
+            {
+                _renderPassDescriptor = CFBridgingRelease(p->rp);
+                p->rp = NULL;
+                ctx->state.clear_bitmask = 0;
+                mgl_fb_clear_folded++;
+                return _renderPassDescriptor != nil;
+            }
+            [self fbFlushPendingClear];
+        }
     }
 
     static struct {
@@ -1266,17 +1318,29 @@ static MTLColorWriteMask fbGLWriteMask(GLMContext ctx, int i)
 - (void) fbClear:(const MGLFBClearRequest *)req
 {
     FBTargets T;
+    struct MGLExtMetal_fb *m = FBM(ctx);
 
+    /* the clear orders after everything drawn so far: end the open pass, but keep a
+     * clear already waiting (this one may merge into it) */
+    m->pending_clear_hold++;
     [self endRenderEncoding];
+    m->pending_clear_hold--;
     [self fbEnsureCommandBuffer];
     [self fbInitDefaultFramebuffer];
 
+    memset(&T, 0, sizeof(T));
     if (![self fbCollectTargets:req->fbo into:&T renderTarget:true])
+    {
+        [self fbFlushPendingClear];
         return;
+    }
 
     MTLScissorRect sc = [self fbScissorFor:T.width h:T.height];
     if (sc.width == 0 || sc.height == 0)
+    {
+        [self fbFlushPendingClear];
         return;
+    }
 
     bool full = sc.x == 0 && sc.y == 0 && sc.width == T.width && sc.height == T.height;
     bool masks_full = true;
@@ -1291,19 +1355,62 @@ static MTLColorWriteMask fbGLWriteMask(GLMContext ctx, int i)
         MGLFBClearRequest r = *req;
         if (!T.depth.tex) r.depth = GL_FALSE;
         if (!T.stencil.tex) r.stencil = GL_FALSE;
+
+        if (fbDeferClearEnabled())
+        {
+            /* r184: wait for the next render pass and become its load action.  A clear
+             * of the same targets already waiting merges (the later values win); one
+             * for other targets is encoded first. */
+            FBPendingClear *p = fbPending(ctx, true);
+            if (p && p->rp && !(p->fbo == req->fbo && memcmp(&p->T, &T, sizeof(T)) == 0))
+                [self fbFlushPendingClear];
+            if (p)
+            {
+                if (p->rp)
+                {
+                    for (int i = 0; i < MAX_COLOR_ATTACHMENTS; i++)
+                        if (r.color_slots & (1u << i))
+                        {
+                            p->req.color_kind[i] = r.color_kind[i];
+                            p->req.color[i] = r.color[i];
+                        }
+                    p->req.color_slots |= r.color_slots;
+                    if (r.depth)   { p->req.depth = GL_TRUE;   p->req.depth_value = r.depth_value; }
+                    if (r.stencil) { p->req.stencil = GL_TRUE; p->req.stencil_value = r.stencil_value; }
+                    CFBridgingRelease(p->rp);
+                    p->rp = NULL;
+                }
+                else
+                {
+                    p->req = r;
+                    p->fbo = req->fbo;
+                    p->T = T;
+                }
+                MTLRenderPassDescriptor *rp = [self fbRenderPassFor:req->fbo targets:&T clear:&p->req];
+                p->rp = rp ? (void *)CFBridgingRetain(rp) : NULL;
+                mgl_fb_clear_deferred++;
+                return;
+            }
+        }
+
+        [self fbFlushPendingClear];
         MTLRenderPassDescriptor *rp = [self fbRenderPassFor:req->fbo targets:&T clear:&r];
-        id<MTLRenderCommandEncoder> enc = [_currentCommandBuffer renderCommandEncoderWithDescriptor:rp];
+        id<MTLRenderCommandEncoder> enc = [[self fbCB] renderCommandEncoderWithDescriptor:rp];
         enc.label = @"MGL clear (load action)";
         [enc endEncoding];
+        mgl_fb_clear_passes++;
         return;
     }
+
+    /* a scissored / masked clear draws in a pass of its own, after a waiting one */
+    [self fbFlushPendingClear];
 
     /* scissored / masked: draw a full-screen triangle */
     id<MTLRenderPipelineState> ps = [self fbClearPipelineFor:&T req:req];
     if (!ps) return;
 
     MTLRenderPassDescriptor *rp = [self fbRenderPassFor:req->fbo targets:&T clear:NULL];
-    id<MTLRenderCommandEncoder> enc = [_currentCommandBuffer renderCommandEncoderWithDescriptor:rp];
+    id<MTLRenderCommandEncoder> enc = [[self fbCB] renderCommandEncoderWithDescriptor:rp];
     enc.label = @"MGL clear (draw)";
     [enc setRenderPipelineState:ps];
     [enc setViewport:(MTLViewport){ 0, 0, (double)T.width, (double)T.height, 0.0, 1.0 }];
@@ -1420,7 +1527,7 @@ static MTLColorWriteMask fbGLWriteMask(GLMContext ctx, int i)
     }
 
     MGL_TRAIL_LOG(@"MGL TRAIL MGLRenderer+Framebuffer.m:1412 status=%d", (int)(_currentCommandBuffer ? _currentCommandBuffer.status : -1));
-    id<MTLComputeCommandEncoder> enc = [_currentCommandBuffer computeCommandEncoder];
+    id<MTLComputeCommandEncoder> enc = [[self fbCB] computeCommandEncoder];
     enc.label = @"MGL rgb9e5 quantize";
     [enc setComputePipelineState:ps];
     [enc setTexture:tex atIndex:0];
@@ -1497,7 +1604,7 @@ static MTLColorWriteMask fbGLWriteMask(GLMContext ctx, int i)
         opt = req->aspect == MGL_FB_ASPECT_STENCIL ? MTLBlitOptionStencilFromDepthStencil : MTLBlitOptionDepthFromDepthStencil;
 
     MGL_TRAIL_LOG(@"MGL TRAIL MGLRenderer+Framebuffer.m:1488 status=%d", (int)(_currentCommandBuffer ? _currentCommandBuffer.status : -1));
-    id<MTLBlitCommandEncoder> blit = [_currentCommandBuffer blitCommandEncoder];
+    id<MTLBlitCommandEncoder> blit = [[self fbCB] blitCommandEncoder];
     blit.label = @"MGL readback";
     [blit copyFromTexture:src.tex sourceSlice:src.slice sourceLevel:src.level
              sourceOrigin:MTLOriginMake(x0, y0, src.plane) sourceSize:MTLSizeMake(cw, ch, 1)
@@ -1606,7 +1713,7 @@ typedef struct FBBlitParams {
     d.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
     id<MTLTexture> tmp = [_device newTextureWithDescriptor:d];
     MGL_TRAIL_LOG(@"MGL TRAIL MGLRenderer+Framebuffer.m:1596 status=%d", (int)(_currentCommandBuffer ? _currentCommandBuffer.status : -1));
-    id<MTLBlitCommandEncoder> blit = [_currentCommandBuffer blitCommandEncoder];
+    id<MTLBlitCommandEncoder> blit = [[self fbCB] blitCommandEncoder];
     [blit copyFromTexture:tex sourceSlice:t->slice sourceLevel:t->level sourceOrigin:MTLOriginMake(0, 0, t->plane)
                sourceSize:MTLSizeMake(w, h, 1) toTexture:tmp destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
     [blit endEncoding];
@@ -1679,7 +1786,7 @@ typedef struct FBBlitParams {
 
     MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
     fbSetAttachment(rp.colorAttachments[0], dst, MTLLoadActionLoad);
-    id<MTLRenderCommandEncoder> enc = [_currentCommandBuffer renderCommandEncoderWithDescriptor:rp];
+    id<MTLRenderCommandEncoder> enc = [[self fbCB] renderCommandEncoderWithDescriptor:rp];
     enc.label = @"MGL blit";
     [enc setRenderPipelineState:ps];
     [enc setViewport:(MTLViewport){ 0, 0, (double)DW, (double)DH, 0.0, 1.0 }];
@@ -1723,7 +1830,7 @@ typedef struct FBBlitParams {
     }
     rp.renderTargetWidth = ms.width;
     rp.renderTargetHeight = ms.height;
-    id<MTLRenderCommandEncoder> enc = [_currentCommandBuffer renderCommandEncoderWithDescriptor:rp];
+    id<MTLRenderCommandEncoder> enc = [[self fbCB] renderCommandEncoderWithDescriptor:rp];
     [enc endEncoding];
     return res;
 }
@@ -1783,7 +1890,7 @@ typedef struct DSBlitParams {
     if (!out || !buf) return nil;
 
     MGL_TRAIL_LOG(@"MGL TRAIL MGLRenderer+Framebuffer.m:1764 status=%d", (int)(_currentCommandBuffer ? _currentCommandBuffer.status : -1));
-    id<MTLBlitCommandEncoder> blit = [_currentCommandBuffer blitCommandEncoder];
+    id<MTLBlitCommandEncoder> blit = [[self fbCB] blitCommandEncoder];
     blit.label = @"MGL ds blit stage";
     [blit copyFromTexture:src->tex sourceSlice:src->slice sourceLevel:src->level
              sourceOrigin:MTLOriginMake(0, 0, src->plane) sourceSize:MTLSizeMake(W, H, 1)
@@ -1901,7 +2008,7 @@ typedef struct DSBlitParams {
     id<MTLBuffer> buf = [_device newBufferWithLength:W * H options:MTLResourceStorageModeShared];
     if (!buf) return false;
     MGL_TRAIL_LOG(@"MGL TRAIL MGLRenderer+Framebuffer.m:1881 status=%d", (int)(_currentCommandBuffer ? _currentCommandBuffer.status : -1));
-    id<MTLBlitCommandEncoder> blit = [_currentCommandBuffer blitCommandEncoder];
+    id<MTLBlitCommandEncoder> blit = [[self fbCB] blitCommandEncoder];
     [blit copyFromTexture:staged sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
               sourceSize:MTLSizeMake(W, H, 1) toBuffer:buf destinationOffset:0 destinationBytesPerRow:W
        destinationBytesPerImage:W * H options:MTLBlitOptionNone];
@@ -1930,7 +2037,7 @@ typedef struct DSBlitParams {
     rp.renderTargetWidth = DW;
     rp.renderTargetHeight = DH;
 
-    id<MTLRenderCommandEncoder> enc = [_currentCommandBuffer renderCommandEncoderWithDescriptor:rp];
+    id<MTLRenderCommandEncoder> enc = [[self fbCB] renderCommandEncoderWithDescriptor:rp];
     enc.label = @"MGL depth/stencil blit";
     [enc setRenderPipelineState:ps];
     [enc setDepthStencilState:st];
@@ -2063,7 +2170,7 @@ typedef struct DSBlitParams {
         NSInteger x1 = MIN(MIN((NSInteger)s[2], SW), DW - ox), y1 = MIN(MIN((NSInteger)s[3], SH), DH - oy);
         if (x1 <= x0 || y1 <= y0) return;
         MGL_TRAIL_LOG(@"MGL TRAIL MGLRenderer+Framebuffer.m:2042 status=%d", (int)(_currentCommandBuffer ? _currentCommandBuffer.status : -1));
-        id<MTLBlitCommandEncoder> blit = [_currentCommandBuffer blitCommandEncoder];
+        id<MTLBlitCommandEncoder> blit = [[self fbCB] blitCommandEncoder];
         [blit copyFromTexture:src.tex sourceSlice:src.slice sourceLevel:src.level sourceOrigin:MTLOriginMake(x0, y0, src.plane)
                    sourceSize:MTLSizeMake(x1 - x0, y1 - y0, 1) toTexture:dst.tex destinationSlice:dst.slice destinationLevel:dst.level
             destinationOrigin:MTLOriginMake(x0 + ox, y0 + oy, dst.plane)];
@@ -2102,7 +2209,7 @@ typedef struct DSBlitParams {
         id<MTLBuffer> sbuf = [_device newBufferWithLength:SW * SH * sb options:MTLResourceStorageModeShared];
         id<MTLBuffer> dbuf = [_device newBufferWithLength:DW * DH * db options:MTLResourceStorageModeShared];
         MGL_TRAIL_LOG(@"MGL TRAIL MGLRenderer+Framebuffer.m:2080 status=%d", (int)(_currentCommandBuffer ? _currentCommandBuffer.status : -1));
-        id<MTLBlitCommandEncoder> blit = [_currentCommandBuffer blitCommandEncoder];
+        id<MTLBlitCommandEncoder> blit = [[self fbCB] blitCommandEncoder];
         [blit copyFromTexture:stex sourceSlice:sslice sourceLevel:slevel sourceOrigin:MTLOriginMake(0, 0, splane) sourceSize:MTLSizeMake(SW, SH, 1)
                      toBuffer:sbuf destinationOffset:0 destinationBytesPerRow:SW * sb destinationBytesPerImage:SW * SH * sb options:so];
         [blit copyFromTexture:dst.tex sourceSlice:dst.slice sourceLevel:dst.level sourceOrigin:MTLOriginMake(0, 0, dst.plane) sourceSize:MTLSizeMake(DW, DH, 1)
@@ -2129,7 +2236,7 @@ typedef struct DSBlitParams {
             }
 
         MGL_TRAIL_LOG(@"MGL TRAIL MGLRenderer+Framebuffer.m:2106 status=%d", (int)(_currentCommandBuffer ? _currentCommandBuffer.status : -1));
-        blit = [_currentCommandBuffer blitCommandEncoder];
+        blit = [[self fbCB] blitCommandEncoder];
         [blit copyFromBuffer:dbuf sourceOffset:0 sourceBytesPerRow:DW * db sourceBytesPerImage:DW * DH * db sourceSize:MTLSizeMake(DW, DH, 1)
                    toTexture:dst.tex destinationSlice:dst.slice destinationLevel:dst.level destinationOrigin:MTLOriginMake(0, 0, dst.plane) options:dopt];
         [blit endEncoding];
@@ -2218,7 +2325,7 @@ typedef struct DSBlitParams {
         [_currentCommandBuffer presentDrawable:drawable];
     }
 
-    id<MTLCommandBuffer> cb = _currentCommandBuffer;
+    id<MTLCommandBuffer> cb = [self fbCB];
     [self commitCommandBufferWithAGXRecovery:cb];
     _drawable = nil;
     [self newCommandBuffer];
@@ -2289,7 +2396,7 @@ typedef struct DSBlitParams {
         rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
         rp.colorAttachments[0].storeAction = MTLStoreActionStore;
     }
-    id<MTLRenderCommandEncoder> enc = [_currentCommandBuffer renderCommandEncoderWithDescriptor:rp];
+    id<MTLRenderCommandEncoder> enc = [[self fbCB] renderCommandEncoderWithDescriptor:rp];
     [enc endEncoding];
 
     Texture *tex = rb->base.tex;
@@ -2297,6 +2404,46 @@ typedef struct DSBlitParams {
     tex->mtl_data = (void *)CFBridgingRetain(t);
     tex->dirty_bits = 0;
     return true;
+}
+
+@end
+
+@implementation MGLRenderer (FBDeferredClear)
+
+/* r184: encode a waiting whole-target clear as its own (empty) pass — the pre-r184
+ * behaviour, now only for a clear nothing folded: something other than the next
+ * render pass of the same targets needs the cleared contents (a blit, a readback, a
+ * compute encoder, a commit, another framebuffer's pass, a scissored clear). */
+- (void) fbFlushPendingClear
+{
+    struct MGLExtMetal_fb *m = FBM(ctx);
+    FBPendingClear *p = m ? (FBPendingClear *)m->pending_clear : NULL;
+    if (!p || !p->rp || m->pending_clear_hold)
+        return;
+
+    MTLRenderPassDescriptor *rp = CFBridgingRelease(p->rp);
+    p->rp = NULL;                           /* taken first: the calls below may come back here */
+
+    if (_currentRenderEncoder)              /* not expected: a pass opened after the clear went through -fbCB */
+        [self endRenderEncoding];
+    if (!_currentCommandBuffer || _currentCommandBuffer.status >= MTLCommandBufferStatusCommitted)
+        [self newCommandBuffer];
+    if (!_currentCommandBuffer)
+        return;
+    [self compatCSDrain];                   /* no encoder while the compat CS worker encodes */
+
+    id<MTLRenderCommandEncoder> enc = [_currentCommandBuffer renderCommandEncoderWithDescriptor:rp];
+    enc.label = @"MGL clear (load action)";
+    [enc endEncoding];
+    mgl_fb_clear_passes++;
+}
+
+- (id<MTLCommandBuffer>) fbCB
+{
+    struct MGLExtMetal_fb *m = FBM(ctx);
+    if (m && m->pending_clear && ((FBPendingClear *)m->pending_clear)->rp)
+        [self fbFlushPendingClear];
+    return _currentCommandBuffer;
 }
 
 @end

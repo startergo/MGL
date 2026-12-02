@@ -80,7 +80,7 @@ static void td_level_dims(const TDShape *s, GLuint level, NSUInteger *w, NSUInte
     if (_currentCommandBuffer == nil || _currentCommandBuffer.status >= MTLCommandBufferStatusCommitted)
         [self newCommandBuffer];
 
-    return [_currentCommandBuffer blitCommandEncoder];
+    return [[self fbCB] blitCommandEncoder];
 }
 
 /* commit the current command buffer, wait for it and start a new one */
@@ -88,7 +88,7 @@ static void td_level_dims(const TDShape *s, GLuint level, NSUInteger *w, NSUInte
 {
     [self endRenderEncoding];
 
-    id<MTLCommandBuffer> cb = _currentCommandBuffer;
+    id<MTLCommandBuffer> cb = [self fbCB];
     if (cb && cb.status < MTLCommandBufferStatusCommitted)
     {
         [self commitCommandBufferWithAGXRecovery:cb];
@@ -666,7 +666,7 @@ static void td_level_dims(const TDShape *s, GLuint level, NSUInteger *w, NSUInte
         [self newCommandBuffer];
 
     MGL_TRAIL_LOG(@"MGL TRAIL MGLRenderer+TextureData.m:548 status=%d", (int)(_currentCommandBuffer ? _currentCommandBuffer.status : -1));
-    id<MTLComputeCommandEncoder> enc = [_currentCommandBuffer computeCommandEncoder];
+    id<MTLComputeCommandEncoder> enc = [[self fbCB] computeCommandEncoder];
     [enc setComputePipelineState:pipe];
 
     for (GLsizei z = 0; z < r->d; z++)

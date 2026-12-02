@@ -497,7 +497,7 @@ static struct MGLExtMetal_texext s_texext_metal_funcs = {
     BOOL had_encoder = (_currentRenderEncoder != nil);
     [self endRenderEncoding];
 
-    id<MTLCommandBuffer> cb = _currentCommandBuffer;
+    id<MTLCommandBuffer> cb = [self fbCB];
     BOOL own_cb = NO;
     if (!cb || cb.status >= MTLCommandBufferStatusCommitted)
     {

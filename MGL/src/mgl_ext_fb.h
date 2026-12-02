@@ -90,6 +90,12 @@ struct MGLExtMetal_fb {
      * Metal texture address can never alias two generations of the default fb */
     uint64_t default_fb_gen;
     void *pipeline_cache;           /* retained NSMutableDictionary */
+    /* r184: a whole-target clear waiting to become the next render pass's load
+     * action (FBPendingClear, MGLRenderer+Framebuffer.m); NULL/empty = none.
+     * pending_clear_hold > 0 keeps endRenderEncoding from encoding it (the
+     * clear itself and -newRenderEncoder, which folds it). */
+    void *pending_clear;
+    int   pending_clear_hold;
     GLuint default_width, default_height;
     GLint  max_samples;
     GLboolean scissor_initialized;

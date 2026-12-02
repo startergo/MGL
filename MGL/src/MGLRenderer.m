@@ -2194,7 +2194,7 @@ static bool mgl_writable_binding(GLMContext ctx, Buffer *ptr)
                                                 _currentRenderEncoder = nil;
                                             }
 
-                                            id<MTLBlitCommandEncoder> blitEncoder = [_currentCommandBuffer blitCommandEncoder];
+                                            id<MTLBlitCommandEncoder> blitEncoder = [[self fbCB] blitCommandEncoder];
                                             if (blitEncoder) {
                                                 [blitEncoder copyFromBuffer:tempBuffer
                                                           sourceOffset:0
@@ -2248,7 +2248,7 @@ static bool mgl_writable_binding(GLMContext ctx, Buffer *ptr)
                                                 _currentRenderEncoder = nil;
                                             }
 
-                                            id<MTLBlitCommandEncoder> blitEncoder = [_currentCommandBuffer blitCommandEncoder];
+                                            id<MTLBlitCommandEncoder> blitEncoder = [[self fbCB] blitCommandEncoder];
                                             if (blitEncoder) {
                                                 [blitEncoder copyFromBuffer:tempBuffer
                                                           sourceOffset:0
@@ -3218,7 +3218,7 @@ extern FBOAttachment *getFBOAttachment(GLMContext ctx, Framebuffer *fbo, GLenum 
 
     // start blit encoder
     id<MTLBlitCommandEncoder> blitCommandEncoder;
-    blitCommandEncoder = [_currentCommandBuffer blitCommandEncoder];
+    blitCommandEncoder = [[self fbCB] blitCommandEncoder];
     [blitCommandEncoder
         copyFromTexture:readtexid sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(srcX0, srcY0, 0) sourceSize:MTLSizeMake(srcX1-srcX0, srcY1-srcY0, 1)
         toTexture:drawtexid destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(dstX0, dstY0, 0) /*destinationSize:MTLSizeMake(dstX1, dstY1, 0)*/ ];
@@ -3334,7 +3334,7 @@ void mtlBlitFramebuffer(GLMContext glm_ctx, GLint srcX0, GLint srcY0, GLint srcX
         if (!_currentCommandBuffer && ![self newCommandBuffer]) newT = nil;
         if (newT)
         {
-            id<MTLBlitCommandEncoder> benc = [_currentCommandBuffer blitCommandEncoder];
+            id<MTLBlitCommandEncoder> benc = [[self fbCB] blitCommandEncoder];
             if (benc)
             {
                 [benc copyFromTexture: keepOld toTexture: newT];
@@ -3800,8 +3800,11 @@ void mtlBlitFramebuffer(GLMContext glm_ctx, GLint srcX0, GLint srcY0, GLint srcX
         return false;
     }
 
-    // end encoding on current render encoder
+    // end encoding on current render encoder (r184: a deferred clear is kept, the
+    // pass built below folds it in or encodes it first)
+    ctx->mtl_funcs.ext_fb->pending_clear_hold++;
     [self endRenderEncoding];
+    ctx->mtl_funcs.ext_fb->pending_clear_hold--;
 
     // render pass for the bound draw framebuffer (fb domain: MGLRenderer+Framebuffer.m)
     {
@@ -3863,7 +3866,7 @@ void mtlBlitFramebuffer(GLMContext glm_ctx, GLint srcX0, GLint srcY0, GLint srcX
     @try {
         mglCallExtHooks(self, "RenderPassDescriptor:", _renderPassDescriptor); // extHookRenderPassDescriptor
         id<MTLRenderCommandEncoder> mtlEnc =
-            [_currentCommandBuffer renderCommandEncoderWithDescriptor: _renderPassDescriptor];
+            [[self fbCB] renderCommandEncoderWithDescriptor: _renderPassDescriptor];
         _currentRenderEncoder = mtlEnc;
         if (!_currentRenderEncoder) {
             NSLog(@"MGL ERROR: Failed to create render encoder - invalid render pass descriptor or command buffer");
@@ -4532,6 +4535,10 @@ void mtlBlitFramebuffer(GLMContext glm_ctx, GLint srcX0, GLint srcY0, GLint srcX
             _currentRenderEncoder = NULL;
         }
     }
+    /* r184: whoever ends the pass is about to do other GPU work (a blit, a compute
+     * encoder, a commit, a pass on other targets): a deferred clear goes first.  The
+     * clear itself and -newRenderEncoder hold it (pending_clear_hold). */
+    [self fbFlushPendingClear];
 }
 
 // ULTIMATE FAILSAFE: Emergency Metal state reset to recover from corruption
@@ -5525,7 +5532,7 @@ void mtlBlitFramebuffer(GLMContext glm_ctx, GLint srcX0, GLint srcY0, GLint srcX
     if (!_currentCommandBuffer || _currentCommandBuffer.status >= MTLCommandBufferStatusCommitted)
         RETURN_ON_FAILURE([self newCommandBuffer]);
 
-    id <MTLComputeCommandEncoder> computeCommandEncoder = [_currentCommandBuffer computeCommandEncoder];
+    id <MTLComputeCommandEncoder> computeCommandEncoder = [[self fbCB] computeCommandEncoder];
     assert(computeCommandEncoder);
 
     RETURN_ON_FAILURE([self processCompute:computeCommandEncoder]);
@@ -5946,7 +5953,7 @@ void mtlFlush (GLMContext glm_ctx, bool finish)
             _drawable = [_layer nextDrawable];
             if (_drawable == NULL) {
                 NSLog(@"MGL ERROR: Failed to obtain any drawable from Metal layer");
-                [_currentCommandBuffer commit];
+                [[self fbCB] commit];
                 return;
             }
         }
@@ -5954,7 +5961,7 @@ void mtlFlush (GLMContext glm_ctx, bool finish)
         // Validate drawable and layer compatibility for AGX driver
         if (_layer == NULL) {
             NSLog(@"MGL ERROR: Metal layer is NULL, cannot present drawable");
-            [_currentCommandBuffer commit];
+            [[self fbCB] commit];
             return;
         }
 
@@ -6005,7 +6012,7 @@ void mtlFlush (GLMContext glm_ctx, bool finish)
 
             // Don't present, but still commit the command buffer if possible
             @try {
-                [_currentCommandBuffer commit];
+                [[self fbCB] commit];
             } @catch (NSException *commitException) {
                 NSLog(@"MGL ERROR: Command buffer commit also failed: %@", commitException);
             }
@@ -6174,7 +6181,7 @@ void mtlFlushBufferRange(GLMContext glm_ctx, Buffer *buf, GLintptr offset, GLsiz
 
     // start blit encoder
     id<MTLBlitCommandEncoder> blitCommandEncoder;
-    blitCommandEncoder = [_currentCommandBuffer blitCommandEncoder];
+    blitCommandEncoder = [[self fbCB] blitCommandEncoder];
 
     [blitCommandEncoder generateMipmapsForTexture:texture];
     [blitCommandEncoder endEncoding];
@@ -6216,7 +6223,7 @@ void mtlGenerateMipmaps(GLMContext glm_ctx, Texture *tex)
 
     // start blit encoder
     id<MTLBlitCommandEncoder> blitCommandEncoder;
-    blitCommandEncoder = [_currentCommandBuffer blitCommandEncoder];
+    blitCommandEncoder = [[self fbCB] blitCommandEncoder];
 
     [blitCommandEncoder copyFromBuffer:buffer sourceOffset:src_offset sourceBytesPerRow:src_pitch sourceBytesPerImage:src_image_size sourceSize:MTLSizeMake(width, height, depth) toTexture:texture destinationSlice:zoffset destinationLevel:level destinationOrigin:MTLOriginMake(xoffset, yoffset, 0)
                                 options:MTLBlitOptionNone];
@@ -7586,6 +7593,10 @@ void* CppCreateMGLRendererHeadless (void *glm_ctx)
         NSLog(@"MGL ERROR: Cannot commit NULL command buffer");
         return;
     }
+
+    /* r184: a deferred clear belongs to this buffer's work */
+    if (commandBuffer == _currentCommandBuffer)
+        [self fbFlushPendingClear];
 
     // Pre-commit validation for AGX driver
     if (commandBuffer.error) {
